@@ -1,0 +1,853 @@
+From fcd5e1683e2a6973090fcb2b343429ce2e81f730 Mon Sep 17 00:00:00 2001
+From: Erik Bourget <erik@ebourget.net>
+Date: Sun, 6 Dec 2026 20:38:41 -0500
+Subject: [PATCH] video_core/vulkan: defer full-surface clears into
+ LOAD_OP_CLEAR, keep depth pass open, and fast-path 1:1 blits
+
+- Defer full-surface mip0/layer0 non-MSAA clears and fuse them into the next
+  matching renderpass's LOAD_OP_CLEAR (with per-attachment color/depth clear
+  loadOp cache slots), avoiding standalone transfer clear passes and TBDR
+  load+store round-trips on Adreno/Mali. Flush lazily on any non-fused access
+  (sampling, copy, blit, upload, download, reinterpret, scale-up, display).
+- Keep an active color+depth renderpass open when a subsequent draw on the same
+  color+depth target disables depth test/write (instead of splitting into a
+  color-only renderpass and forcing a tile store/reload), while ending the pass
+  before sampling the active depth image and fixing depth_test_enable when
+  allow_depth_stencil_write is 0.
+- Fast-path unflipped 1:1 matching-format blits (after MSAA resolve) through
+  CopyTextures (vkCmdCopyImage) instead of vkCmdBlitImage.
+---
+ .../renderer_vulkan/vk_rasterizer.cpp         |  48 ++++--
+ .../renderer_vulkan/vk_render_manager.cpp     | 141 +++++++++++++----
+ .../renderer_vulkan/vk_render_manager.h       |  52 ++++--
+ .../renderer_vulkan/vk_texture_runtime.cpp    | 148 ++++++++++++------
+ .../renderer_vulkan/vk_texture_runtime.h      |  31 ++++
+ 5 files changed, 316 insertions(+), 104 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index ad77771..60a45a2 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -268,18 +268,16 @@ void RasterizerVulkan::SyncDrawState() {
+         (regs.framebuffer.framebuffer.allow_depth_stencil_write != 0)
+             ? static_cast<u32>(regs.framebuffer.output_merger.stencil_test.write_mask)
+             : 0;
+-    // SyncDepthTest();
+-    const bool test_enabled = regs.framebuffer.output_merger.depth_test_enable == 1 ||
+-                              regs.framebuffer.output_merger.depth_write_enable == 1;
++    // SyncDepthTest() / SyncDepthWriteMask();
++    const bool write_enable = (regs.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
++                               regs.framebuffer.output_merger.depth_write_enable);
++    const bool test_enabled = regs.framebuffer.output_merger.depth_test_enable == 1 || write_enable;
+     const auto compare_op = regs.framebuffer.output_merger.depth_test_enable == 1
+                                 ? regs.framebuffer.output_merger.depth_test_func.Value()
+                                 : Pica::FramebufferRegs::CompareFunc::Always;
+ 
+     pipeline_info.state.depth_stencil.depth_test_enable.Assign(test_enabled);
+     pipeline_info.state.depth_stencil.depth_compare_op.Assign(compare_op);
+-    // SyncDepthWriteMask();
+-    const bool write_enable = (regs.framebuffer.framebuffer.allow_depth_stencil_write != 0 &&
+-                               regs.framebuffer.output_merger.depth_write_enable);
+     pipeline_info.state.depth_stencil.depth_write_enable.Assign(write_enable);
+ }
+ 
+@@ -596,14 +594,24 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     const bool shadow_rendering = regs.framebuffer.IsShadowRendering();
+     const bool has_stencil = regs.framebuffer.HasStencil();
+ 
++    const PAddr color_addr = regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress();
++    const PAddr depth_addr = regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress();
+     const bool write_color_fb = shadow_rendering || pipeline_info.GetFinalColorWriteMask(instance);
+     const bool write_depth_fb = pipeline_info.IsDepthWriteEnabled();
+-    const bool using_color_fb =
+-        regs.framebuffer.framebuffer.GetColorBufferPhysicalAddress() != 0 && write_color_fb;
+-    const bool using_depth_fb =
+-        !shadow_rendering && regs.framebuffer.framebuffer.GetDepthBufferPhysicalAddress() != 0 &&
++    const bool using_color_fb = color_addr != 0 && write_color_fb;
++    bool using_depth_fb =
++        !shadow_rendering && depth_addr != 0 &&
+         (write_depth_fb || regs.framebuffer.output_merger.depth_test_enable != 0 ||
+          (has_stencil && pipeline_info.state.depth_stencil.stencil_test_enable));
++    if (!using_depth_fb && !shadow_rendering && using_color_fb && depth_addr != 0) {
++        const auto color_fmt =
++            VideoCore::PixelFormatFromColorFormat(regs.framebuffer.framebuffer.color_format);
++        const auto depth_fmt =
++            VideoCore::PixelFormatFromDepthFormat(regs.framebuffer.framebuffer.depth_format);
++        if (renderpass_cache.HasActivePassWithDepth(color_addr, depth_addr, color_fmt, depth_fmt)) {
++            using_depth_fb = true;
++        }
++    }
+ 
+     const auto fb_helper = res_cache.GetFramebufferSurfaces(using_color_fb, using_depth_fb);
+     const Framebuffer* framebuffer = fb_helper.Framebuffer();
+@@ -645,7 +653,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     UploadUniforms(accelerate);
+ 
+     // Begin rendering
+-    renderpass_cache.BeginRendering(framebuffer, draw_rect);
++    Surface* color_surface =
++        framebuffer->color_id ? &res_cache.GetSurface(framebuffer->color_id) : nullptr;
++    Surface* depth_surface =
++        framebuffer->depth_id ? &res_cache.GetSurface(framebuffer->depth_id) : nullptr;
++    renderpass_cache.BeginRendering(framebuffer, draw_rect, color_surface, depth_surface);
+ 
+     // Configure viewport and scissor
+     const auto viewport = fb_helper.Viewport();
+@@ -727,6 +739,7 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+                 switch (texture.config.type.Value()) {
+                 case TextureType::Shadow2D: {
+                     Surface& surface = res_cache.GetTextureSurface(texture);
++                    surface.FlushPendingClear();
+                     Sampler& sampler = res_cache.GetSampler(texture.config);
+                     surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+                     update_queue.AddImageSampler(texture_set, texture_index, 0,
+@@ -744,6 +757,10 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+                 }
+             }
+             Surface& surface = res_cache.GetTextureSurface(texture);
++            surface.FlushPendingClear();
++            if (renderpass_cache.IsActiveDepthImage(surface.Image())) {
++                renderpass_cache.EndRendering();
++            }
+             Sampler& sampler = res_cache.GetSampler(texture.config);
+             const vk::ImageView color_view = framebuffer->ImageView(SurfaceType::Color);
+             const bool is_feedback_loop = color_view == surface.FramebufferView();
+@@ -782,12 +799,17 @@ void RasterizerVulkan::SyncTextureUnits(const Framebuffer* framebuffer) {
+         }
+         if (texture_index == 0 && texture.config.type == TextureType::Shadow2D) {
+             Surface& surface = res_cache.GetTextureSurface(texture);
++            surface.FlushPendingClear();
+             Sampler& sampler = res_cache.GetSampler(texture.config);
+             surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+             bindings[texture_index] = {surface.StorageView(), sampler.Handle()};
+             continue;
+         }
+         Surface& surface = res_cache.GetTextureSurface(texture);
++        surface.FlushPendingClear();
++        if (renderpass_cache.IsActiveDepthImage(surface.Image())) {
++            renderpass_cache.EndRendering();
++        }
+         Sampler& sampler = res_cache.GetSampler(texture.config);
+         const bool is_feedback_loop = color_view == surface.FramebufferView();
+         const vk::ImageView texture_view =
+@@ -830,6 +852,7 @@ void RasterizerVulkan::SyncUtilityTextures(const Framebuffer* framebuffer) {
+         const u32 shadow_texture_unit = regs.lighting.config0.shadow_selector.Value();
+         const auto shadow_texture = regs.texturing.GetTextures()[shadow_texture_unit];
+         Surface& shadow_surface = res_cache.GetTextureSurface(shadow_texture);
++        shadow_surface.FlushPendingClear();
+         update_queue.AddStorageImage(utility_set, 0, shadow_surface.StorageView());
+     } else {
+         if (instance.IsNullDescriptorSupported()) {
+@@ -858,6 +881,7 @@ void RasterizerVulkan::BindShadowCube(const Pica::TexturingRegs::FullTextureConf
+ 
+         const VideoCore::SurfaceId surface_id = res_cache.GetTextureSurface(info);
+         Surface& surface = res_cache.GetSurface(surface_id);
++        surface.FlushPendingClear();
+         surface.flags |= VideoCore::SurfaceFlagBits::ShadowSource;
+         update_queue.AddImageSampler(texture_set, 0, binding, surface.StorageView(),
+                                      sampler.Handle());
+@@ -880,6 +904,7 @@ void RasterizerVulkan::BindTextureCube(const Pica::TexturingRegs::FullTextureCon
+     };
+ 
+     Surface& surface = res_cache.GetTextureCube(config);
++    surface.FlushPendingClear();
+     Sampler& sampler = res_cache.GetSampler(texture.config);
+     update_queue.AddImageSampler(texture_set, 0, 0, surface.ImageView(), sampler.Handle());
+ }
+@@ -942,6 +967,7 @@ bool RasterizerVulkan::AccelerateDisplay(const Pica::FramebufferConfig& config,
+     }
+ 
+     Surface& src_surface = res_cache.GetSurface(src_surface_id);
++    src_surface.FlushPendingClear();
+     const u32 scaled_width = src_surface.GetScaledWidth();
+     const u32 scaled_height = src_surface.GetScaledHeight();
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_render_manager.cpp b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+index 4ac6928..a748aab 100644
+--- a/src/video_core/renderer_vulkan/vk_render_manager.cpp
++++ b/src/video_core/renderer_vulkan/vk_render_manager.cpp
+@@ -23,8 +23,8 @@ RenderManager::RenderManager(const Instance& instance, Scheduler& scheduler)
+ 
+ RenderManager::~RenderManager() = default;
+ 
+-void RenderManager::BeginRendering(const Framebuffer* framebuffer,
+-                                   Common::Rectangle<u32> draw_rect) {
++void RenderManager::BeginRendering(const Framebuffer* framebuffer, Common::Rectangle<u32> draw_rect,
++                                   Surface* color, Surface* depth) {
+     const vk::Rect2D render_area = {
+         .offset{
+             .x = static_cast<s32>(draw_rect.left),
+@@ -35,21 +35,96 @@ void RenderManager::BeginRendering(const Framebuffer* framebuffer,
+             .height = draw_rect.GetHeight(),
+         },
+     };
+-    const RenderPass new_pass = {
++
++    const PixelFormat color_format = framebuffer->Format(SurfaceType::Color);
++    const PixelFormat depth_format = framebuffer->Format(SurfaceType::Depth);
++
++    bool color_clear = false;
++    bool depth_clear = false;
++    VideoCore::ClearValue color_clear_value{};
++    VideoCore::ClearValue depth_clear_value{};
++
++    if (framebuffer->shadow_rendering || framebuffer->Samples() > 1) {
++        if (color) {
++            color->FlushPendingClear();
++        }
++        if (depth) {
++            depth->FlushPendingClear();
++        }
++    } else {
++        const bool full_fb_draw = draw_rect.left == 0 && draw_rect.bottom == 0 &&
++                                  draw_rect.right == framebuffer->Width() &&
++                                  draw_rect.top == framebuffer->Height();
++        if (color && color->HasPendingClear()) {
++            if (full_fb_draw && framebuffer->color_level == 0 &&
++                color_format != PixelFormat::Invalid && draw_rect == color->GetScaledRect()) {
++                color_clear_value = color->ConsumePendingClear().value;
++                color_clear = true;
++            } else {
++                color->FlushPendingClear();
++            }
++        }
++        if (depth && depth->HasPendingClear()) {
++            if (full_fb_draw && framebuffer->depth_level == 0 &&
++                depth_format != PixelFormat::Invalid && draw_rect == depth->GetScaledRect()) {
++                depth_clear_value = depth->ConsumePendingClear().value;
++                depth_clear = true;
++            } else {
++                depth->FlushPendingClear();
++            }
++        }
++    }
++
++    RenderPass new_pass = {
+         .framebuffer = framebuffer->Handle(),
+-        .render_pass = framebuffer->RenderPass(),
++        .render_pass = (color_clear || depth_clear)
++                           ? GetRenderpass(color_format, depth_format, color_clear, depth_clear,
++                                           framebuffer->Samples())
++                           : framebuffer->RenderPass(),
+         .render_area = render_area,
+-        .clears = {},
+-        .do_clear = false,
+     };
++
++    if (color_clear || depth_clear) {
++        u32 idx = 0;
++        if (color_format != PixelFormat::Invalid) {
++            if (color_clear) {
++                new_pass.clears[idx].color = vk::ClearColorValue{
++                    .float32 = std::array{color_clear_value.color[0], color_clear_value.color[1],
++                                          color_clear_value.color[2], color_clear_value.color[3]},
++                };
++            }
++            idx++;
++        }
++        if (depth_format != PixelFormat::Invalid) {
++            if (depth_clear) {
++                new_pass.clears[idx].depthStencil = vk::ClearDepthStencilValue{
++                    .depth = depth_clear_value.depth,
++                    .stencil = depth_clear_value.stencil,
++                };
++            }
++            idx++;
++        }
++        new_pass.clear_count = idx;
++    }
++
++    if (pass.IsSameActivePass(new_pass)) [[likely]] {
++        num_draws++;
++        return;
++    }
++
++    EndRendering();
+     images = framebuffer->Images();
+     aspects = framebuffer->Aspects();
+     shadow_rendering = framebuffer->shadow_rendering;
++    active_color_addr = color ? color->addr : 0;
++    active_depth_addr = depth ? depth->addr : 0;
++    active_color_format = color_format;
++    active_depth_format = depth_format;
+     BeginRendering(new_pass);
+ }
+ 
+ void RenderManager::BeginRendering(const RenderPass& new_pass) {
+-    if (pass == new_pass) [[likely]] {
++    if (pass.IsSameActivePass(new_pass)) [[likely]] {
+         num_draws++;
+         return;
+     }
+@@ -60,8 +135,8 @@ void RenderManager::BeginRendering(const RenderPass& new_pass) {
+             .renderPass = info.render_pass,
+             .framebuffer = info.framebuffer,
+             .renderArea = info.render_area,
+-            .clearValueCount = info.do_clear ? 2u : 0u,
+-            .pClearValues = info.clears.data(),
++            .clearValueCount = info.clear_count,
++            .pClearValues = info.clear_count ? info.clears.data() : nullptr,
+         };
+         cmdbuf.beginRenderPass(renderpass_begin_info, vk::SubpassContents::eInline);
+     });
+@@ -130,6 +205,10 @@ void RenderManager::EndRendering() {
+     images = {};
+     aspects = {};
+     shadow_rendering = false;
++    active_color_addr = 0;
++    active_depth_addr = 0;
++    active_color_format = PixelFormat::Invalid;
++    active_depth_format = PixelFormat::Invalid;
+ 
+     // The Mali guide recommends flushing at the end of each major renderpass
+     // Testing has shown this has a significant effect on rendering performance
+@@ -140,8 +219,8 @@ void RenderManager::EndRendering() {
+ }
+ 
+ vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
+-                                            VideoCore::PixelFormat depth, bool is_clear,
+-                                            u8 sample_count) {
++                                            VideoCore::PixelFormat depth, bool color_clear,
++                                            bool depth_clear, u8 sample_count) {
+     std::scoped_lock lock{cache_mutex};
+ 
+     const u32 color_index =
+@@ -158,26 +237,32 @@ vk::RenderPass RenderManager::GetRenderpass(VideoCore::PixelFormat color,
+                "Invalid sample count {}", static_cast<u32>(sample_count));
+ 
+     const u32 samples_index = static_cast<u32>(std::bit_width(sample_count) - 1);
++    const u32 clear_index = (color_clear ? 1u : 0u) | (depth_clear ? 2u : 0u);
+ 
+     vk::UniqueRenderPass& renderpass =
+-        cached_renderpasses[color_index][depth_index][samples_index][is_clear];
++        cached_renderpasses[color_index][depth_index][samples_index][clear_index];
+     if (!renderpass) {
+         const vk::Format color_format = instance.GetTraits(color).native;
+         const vk::Format depth_format = instance.GetTraits(depth).native;
+-        const vk::AttachmentLoadOp load_op =
+-            is_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
++        const vk::AttachmentLoadOp color_load_op =
++            color_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
++        const vk::AttachmentLoadOp depth_load_op =
++            depth_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
+ 
+         renderpass = (sample_count > 1)
+-                         ? CreateRenderPassMSAA(color_format, depth_format, load_op,
++                         ? CreateRenderPassMSAA(color_format, depth_format, color_load_op,
++                                                depth_load_op,
+                                                 static_cast<vk::SampleCountFlagBits>(sample_count))
+-                         : CreateRenderPass(color_format, depth_format, load_op);
++                         : CreateRenderPass(color_format, depth_format, color_load_op,
++                                            depth_load_op);
+     }
+ 
+     return *renderpass;
+ }
+ 
+ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Format depth,
+-                                                     vk::AttachmentLoadOp load_op) const {
++                                                     vk::AttachmentLoadOp color_load_op,
++                                                     vk::AttachmentLoadOp depth_load_op) const {
+ 
+     boost::container::static_vector<vk::AttachmentDescription, 2> attachments{};
+     bool use_color = false;
+@@ -189,7 +274,7 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
+         attachments.emplace_back(vk::AttachmentDescription{
+             .format = color,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = color_load_op,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+@@ -209,9 +294,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
+         attachments.emplace_back(vk::AttachmentDescription{
+             .format = depth,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = depth_load_op,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+-            .stencilLoadOp = load_op,
++            .stencilLoadOp = depth_load_op,
+             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+             .initialLayout = vk::ImageLayout::eGeneral,
+             .finalLayout = vk::ImageLayout::eGeneral,
+@@ -247,8 +332,8 @@ vk::UniqueRenderPass RenderManager::CreateRenderPass(vk::Format color, vk::Forma
+ }
+ 
+ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+-    vk::Format color, vk::Format depth, vk::AttachmentLoadOp load_op,
+-    vk::SampleCountFlagBits sample_count) const {
++    vk::Format color, vk::Format depth, vk::AttachmentLoadOp color_load_op,
++    vk::AttachmentLoadOp depth_load_op, vk::SampleCountFlagBits sample_count) const {
+     boost::container::static_vector<vk::AttachmentDescription2, 4> attachments{};
+ 
+     vk::AttachmentReference2 color_resolve_attachment = {.attachment = VK_ATTACHMENT_UNUSED};
+@@ -263,7 +348,7 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+         attachments.emplace_back(vk::AttachmentDescription2{
+             .format = color,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = color_load_op,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+             .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+             .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+@@ -284,9 +369,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+         attachments.emplace_back(vk::AttachmentDescription2{
+             .format = depth,
+             .samples = vk::SampleCountFlagBits::e1,
+-            .loadOp = load_op,
++            .loadOp = depth_load_op,
+             .storeOp = vk::AttachmentStoreOp::eStore,
+-            .stencilLoadOp = load_op,
++            .stencilLoadOp = depth_load_op,
+             .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+             .initialLayout = vk::ImageLayout::eGeneral,
+             .finalLayout = vk::ImageLayout::eGeneral,
+@@ -308,7 +393,7 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+             attachments.emplace_back(vk::AttachmentDescription2{
+                 .format = color,
+                 .samples = sample_count,
+-                .loadOp = load_op,
++                .loadOp = color_load_op,
+                 .storeOp = vk::AttachmentStoreOp::eStore,
+                 .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+                 .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+@@ -328,9 +413,9 @@ vk::UniqueRenderPass RenderManager::CreateRenderPassMSAA(
+             attachments.emplace_back(vk::AttachmentDescription2{
+                 .format = depth,
+                 .samples = sample_count,
+-                .loadOp = load_op,
++                .loadOp = depth_load_op,
+                 .storeOp = vk::AttachmentStoreOp::eStore,
+-                .stencilLoadOp = load_op,
++                .stencilLoadOp = depth_load_op,
+                 .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+                 .initialLayout = vk::ImageLayout::eGeneral,
+                 .finalLayout = vk::ImageLayout::eGeneral,
+diff --git a/src/video_core/renderer_vulkan/vk_render_manager.h b/src/video_core/renderer_vulkan/vk_render_manager.h
+index 8d6270d..dc71561 100644
+--- a/src/video_core/renderer_vulkan/vk_render_manager.h
++++ b/src/video_core/renderer_vulkan/vk_render_manager.h
+@@ -4,10 +4,12 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <bit>
+ #include <mutex>
+ 
+ #include "common/math_util.h"
++#include "video_core/rasterizer_cache/pixel_format.h"
+ #include "video_core/renderer_vulkan/vk_common.h"
+ 
+ namespace VideoCore {
+@@ -19,19 +21,18 @@ namespace Vulkan {
+ class Instance;
+ class Scheduler;
+ class Framebuffer;
++class Surface;
+ 
+ struct RenderPass {
+     vk::Framebuffer framebuffer;
+     vk::RenderPass render_pass;
+     vk::Rect2D render_area;
+-    std::array<vk::ClearValue, 2> clears;
+-    u32 do_clear;
+-
+-    bool operator==(const RenderPass& other) const noexcept {
+-        return std::tie(framebuffer, render_pass, render_area, do_clear) ==
+-                   std::tie(other.framebuffer, other.render_pass, other.render_area,
+-                            other.do_clear) &&
+-               std::memcmp(&clears, &other.clears, sizeof(clears)) == 0;
++    std::array<vk::ClearValue, 2> clears{};
++    u32 clear_count{};
++
++    bool IsSameActivePass(const RenderPass& other) const noexcept {
++        return render_pass && !other.clear_count && framebuffer == other.framebuffer &&
++               render_area == other.render_area;
+     }
+ };
+ 
+@@ -46,7 +47,8 @@ public:
+     ~RenderManager();
+ 
+     /// Begins a new renderpass with the provided framebuffer as render target.
+-    void BeginRendering(const Framebuffer* framebuffer, Common::Rectangle<u32> draw_rect);
++    void BeginRendering(const Framebuffer* framebuffer, Common::Rectangle<u32> draw_rect,
++                        Surface* color = nullptr, Surface* depth = nullptr);
+ 
+     /// Begins a new renderpass with the provided render state.
+     void BeginRendering(const RenderPass& new_pass);
+@@ -54,29 +56,53 @@ public:
+     /// Exits from any currently active renderpass instance
+     void EndRendering();
+ 
++    [[nodiscard]] bool HasActivePassWithDepth(PAddr color_addr, PAddr depth_addr,
++                                              VideoCore::PixelFormat color_format,
++                                              VideoCore::PixelFormat depth_format) const noexcept {
++        return pass.render_pass && !shadow_rendering && active_color_addr == color_addr &&
++               active_depth_addr == depth_addr && active_color_format == color_format &&
++               active_depth_format == depth_format &&
++               active_depth_format != VideoCore::PixelFormat::Invalid;
++    }
++
++    [[nodiscard]] bool IsActiveDepthImage(vk::Image image) const noexcept {
++        return pass.render_pass && images[1] && images[1] == image;
++    }
++
+     /// Returns the renderpass associated with the color-depth format pair
+     vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
+-                                 bool is_clear, u8 sample_count = 1);
++                                 bool color_clear, bool depth_clear, u8 sample_count = 1);
++
++    vk::RenderPass GetRenderpass(VideoCore::PixelFormat color, VideoCore::PixelFormat depth,
++                                 bool is_clear, u8 sample_count = 1) {
++        return GetRenderpass(color, depth, is_clear, is_clear, sample_count);
++    }
+ 
+ private:
+     /// Creates a renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPass(vk::Format color, vk::Format depth,
+-                                          vk::AttachmentLoadOp load_op) const;
++                                          vk::AttachmentLoadOp color_load_op,
++                                          vk::AttachmentLoadOp depth_load_op) const;
+ 
+     /// Creates an MSAA renderpass configured appropriately and stores it in cached_renderpasses
+     vk::UniqueRenderPass CreateRenderPassMSAA(vk::Format color, vk::Format depth,
+-                                              vk::AttachmentLoadOp load_op,
++                                              vk::AttachmentLoadOp color_load_op,
++                                              vk::AttachmentLoadOp depth_load_op,
+                                               vk::SampleCountFlagBits sample_count) const;
+ 
+ private:
+     const Instance& instance;
+     Scheduler& scheduler;
+     vk::UniqueRenderPass cached_renderpasses[NumColorFormats + 1][NumDepthFormats + 1]
+-                                            [std::bit_width(MaxSamples)][2];
++                                            [std::bit_width(MaxSamples)][4];
+     std::mutex cache_mutex;
+     std::array<vk::Image, 4> images;
+     std::array<vk::ImageAspectFlags, 4> aspects;
+     bool shadow_rendering{};
++    PAddr active_color_addr{};
++    PAddr active_depth_addr{};
++    VideoCore::PixelFormat active_color_format{VideoCore::PixelFormat::Invalid};
++    VideoCore::PixelFormat active_depth_format{VideoCore::PixelFormat::Invalid};
+     RenderPass pass{};
+     u32 num_draws{};
+ };
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+index 62c577d..01b3414 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.cpp
+@@ -328,6 +328,9 @@ void TextureRuntime::Finish() {
+ 
+ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
+                                  const VideoCore::TextureCopy& copy) {
++    source.FlushPendingClear();
++    dest.FlushPendingClear();
++
+     const PixelFormat src_format = source.pixel_format;
+     const PixelFormat dst_format = dest.pixel_format;
+     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
+@@ -351,6 +354,26 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
+ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClear& clear) {
+     renderpass_cache.EndRendering();
+ 
++    // MSAA images should always use a render-pass to clear both the MSAA texture and the regular
++    // texture at the same time
++    if (clear.texture_rect == surface.GetScaledRect() && (surface.GetSampleCount() == 1)) {
++        if (clear.texture_level == 0 && clear.texture_layer == 0) {
++            surface.pending_clear = clear;
++            return true;
++        }
++        surface.FlushPendingClear();
++        FlushClear(surface, clear);
++        return true;
++    }
++
++    surface.FlushPendingClear();
++    ClearTextureWithRenderpass(surface, clear);
++    return true;
++}
++
++void TextureRuntime::FlushClear(Surface& surface, const VideoCore::TextureClear& clear) {
++    renderpass_cache.EndRendering();
++
+     const RecordParams params = {
+         .aspect = surface.Aspect(),
+         .pipeline_flags = surface.PipelineStageFlags(),
+@@ -358,63 +381,53 @@ bool TextureRuntime::ClearTexture(Surface& surface, const VideoCore::TextureClea
+         .src_image = surface.Image(),
+     };
+ 
+-    // MSAA images should always use a render-pass to clear both the MSAA texture and the regular
+-    // texture at the same time
+-
+-    if (clear.texture_rect == surface.GetScaledRect() && (surface.GetSampleCount() == 1)) {
+-        scheduler.Record([params, clear](vk::CommandBuffer cmdbuf) {
+-            const vk::ImageSubresourceRange range = {
+-                .aspectMask = params.aspect,
+-                .baseMipLevel = clear.texture_level,
+-                .levelCount = 1,
+-                .baseArrayLayer = clear.texture_layer,
+-                .layerCount = 1,
+-            };
++    scheduler.Record([params, clear](vk::CommandBuffer cmdbuf) {
++        const vk::ImageSubresourceRange range = {
++            .aspectMask = params.aspect,
++            .baseMipLevel = clear.texture_level,
++            .levelCount = 1,
++            .baseArrayLayer = clear.texture_layer,
++            .layerCount = 1,
++        };
+ 
+-            const vk::ImageMemoryBarrier pre_barrier = {
+-                .srcAccessMask = params.src_access,
+-                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+-                .oldLayout = vk::ImageLayout::eGeneral,
+-                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-                .image = params.src_image,
+-                .subresourceRange = range,
+-            };
++        const vk::ImageMemoryBarrier pre_barrier = {
++            .srcAccessMask = params.src_access,
++            .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
++            .oldLayout = vk::ImageLayout::eGeneral,
++            .newLayout = vk::ImageLayout::eTransferDstOptimal,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = params.src_image,
++            .subresourceRange = range,
++        };
+ 
+-            const vk::ImageMemoryBarrier post_barrier = {
+-                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+-                .dstAccessMask = params.src_access,
+-                .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+-                .newLayout = vk::ImageLayout::eGeneral,
+-                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+-                .image = params.src_image,
+-                .subresourceRange = range,
+-            };
++        const vk::ImageMemoryBarrier post_barrier = {
++            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
++            .dstAccessMask = params.src_access,
++            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
++            .newLayout = vk::ImageLayout::eGeneral,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = params.src_image,
++            .subresourceRange = range,
++        };
+ 
+-            cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
+-                                   vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+-
+-            const bool is_color =
+-                static_cast<bool>(params.aspect & vk::ImageAspectFlagBits::eColor);
+-            if (is_color) {
+-                cmdbuf.clearColorImage(params.src_image, vk::ImageLayout::eTransferDstOptimal,
+-                                       MakeClearColorValue(clear.value.color), range);
+-            } else {
+-                cmdbuf.clearDepthStencilImage(params.src_image,
+-                                              vk::ImageLayout::eTransferDstOptimal,
+-                                              MakeClearDepthStencilValue(clear.value), range);
+-            }
++        cmdbuf.pipelineBarrier(params.pipeline_flags, vk::PipelineStageFlagBits::eTransfer,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+ 
+-            cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
+-                                   vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+-        });
+-        return true;
+-    }
++        const bool is_color =
++            static_cast<bool>(params.aspect & vk::ImageAspectFlagBits::eColor);
++        if (is_color) {
++            cmdbuf.clearColorImage(params.src_image, vk::ImageLayout::eTransferDstOptimal,
++                                   MakeClearColorValue(clear.value.color), range);
++        } else {
++            cmdbuf.clearDepthStencilImage(params.src_image, vk::ImageLayout::eTransferDstOptimal,
++                                          MakeClearDepthStencilValue(clear.value), range);
++        }
+ 
+-    ClearTextureWithRenderpass(surface, clear);
+-    return true;
++        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, params.pipeline_flags,
++                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
++    });
+ }
+ 
+ void TextureRuntime::ClearTextureWithRenderpass(Surface& surface,
+@@ -507,6 +520,8 @@ void TextureRuntime::ClearTextureWithRenderpass(Surface& surface,
+ 
+ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+                                   std::span<const VideoCore::TextureCopy> copies) {
++    source.FlushPendingClear();
++    dest.FlushPendingClear();
+     renderpass_cache.EndRendering();
+ 
+     const RecordParams params = {
+@@ -609,6 +624,9 @@ bool TextureRuntime::CopyTextures(Surface& source, Surface& dest,
+ 
+ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+                                   const VideoCore::TextureBlit& blit) {
++    source.FlushPendingClear();
++    dest.FlushPendingClear();
++
+     const bool is_depth_stencil = source.type == VideoCore::SurfaceType::DepthStencil;
+     const auto& depth_traits = instance.GetTraits(source.pixel_format);
+     if (is_depth_stencil && !depth_traits.blit_support) {
+@@ -626,6 +644,25 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+         blit_helper.ResolveTexture(dest);
+     }
+ 
++    const bool unflipped_same_size =
++        blit.src_rect.left < blit.src_rect.right && blit.src_rect.bottom < blit.src_rect.top &&
++        blit.dst_rect.left < blit.dst_rect.right && blit.dst_rect.bottom < blit.dst_rect.top &&
++        blit.src_rect.GetWidth() == blit.dst_rect.GetWidth() &&
++        blit.src_rect.GetHeight() == blit.dst_rect.GetHeight();
++    if (unflipped_same_size && source.traits.native == dest.traits.native &&
++        source.Aspect() == dest.Aspect()) {
++        const VideoCore::TextureCopy copy = {
++            .src_level = blit.src_level,
++            .dst_level = blit.dst_level,
++            .src_layer = blit.src_layer,
++            .dst_layer = blit.dst_layer,
++            .src_offset = {blit.src_rect.left, blit.src_rect.bottom},
++            .dst_offset = {blit.dst_rect.left, blit.dst_rect.bottom},
++            .extent = {blit.src_rect.GetWidth(), blit.src_rect.GetHeight()},
++        };
++        return CopyTextures(source, dest, copy);
++    }
++
+     const RecordParams params = {
+         .aspect = source.Aspect(),
+         .filter = vk::Filter::eNearest,
+@@ -727,6 +764,8 @@ bool TextureRuntime::BlitTextures(Surface& source, Surface& dest,
+ }
+ 
+ void TextureRuntime::GenerateMipmaps(Surface& surface) {
++    surface.FlushPendingClear();
++
+     if (VideoCore::IsCustomFormatCompressed(surface.custom_format)) {
+         LOG_ERROR(Render_Vulkan, "Generating mipmaps for compressed formats unsupported!");
+         return;
+@@ -908,6 +947,7 @@ Surface::Surface(TextureRuntime& runtime_, const VideoCore::SurfaceBase& surface
+ 
+ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
+                      const VideoCore::StagingData& staging) {
++    FlushPendingClear();
+     runtime.renderpass_cache.EndRendering();
+ 
+     const RecordParams params = {
+@@ -996,6 +1036,7 @@ void Surface::Upload(const VideoCore::BufferTextureCopy& upload,
+ }
+ 
+ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
++    FlushPendingClear();
+     const u32 width = material->width;
+     const u32 height = material->height;
+     const auto color = material->textures[0];
+@@ -1070,6 +1111,7 @@ void Surface::UploadCustom(const VideoCore::Material* material, u32 level) {
+ 
+ void Surface::Download(const VideoCore::BufferTextureCopy& download,
+                        const VideoCore::StagingData& staging) {
++    FlushPendingClear();
+     SCOPE_EXIT({
+         scheduler.Finish();
+         runtime.download_buffer.Commit(staging.size);
+@@ -1155,6 +1197,7 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
+ }
+ 
+ void Surface::ScaleUp(u32 new_scale, u8 new_sample_count) {
++    FlushPendingClear();
+     const bool is_mutable = pixel_format == VideoCore::PixelFormat::RGBA8;
+ 
+     vk::ImageCreateFlags flags{};
+@@ -1259,6 +1302,7 @@ vk::PipelineStageFlags Surface::PipelineStageFlags() const noexcept {
+ }
+ 
+ vk::ImageView Surface::CopyImageView() noexcept {
++    FlushPendingClear();
+     auto& copy_handle = handles[Type::Copy];
+     vk::ImageLayout copy_layout = vk::ImageLayout::eGeneral;
+     if (!copy_handle) {
+diff --git a/src/video_core/renderer_vulkan/vk_texture_runtime.h b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+index 16df4d2..14aae61 100644
+--- a/src/video_core/renderer_vulkan/vk_texture_runtime.h
++++ b/src/video_core/renderer_vulkan/vk_texture_runtime.h
+@@ -4,6 +4,7 @@
+ 
+ #pragma once
+ 
++#include <optional>
+ #include <span>
+ #include "video_core/rasterizer_cache/framebuffer_base.h"
+ #include "video_core/rasterizer_cache/rasterizer_cache_base.h"
+@@ -174,6 +175,9 @@ public:
+     bool NeedsConversion(const Surface& surface) const;
+ 
+ private:
++    /// Clears a full surface immediately via transfer clear command
++    void FlushClear(Surface& surface, const VideoCore::TextureClear& clear);
++
+     /// Clears a partial texture rect using a clear rectangle
+     void ClearTextureWithRenderpass(Surface& surface, const VideoCore::TextureClear& clear);
+ 
+@@ -280,6 +284,24 @@ public:
+     /// Returns the pipeline stage flags indicative of the surface
+     vk::PipelineStageFlags PipelineStageFlags() const noexcept;
+ 
++    [[nodiscard]] bool HasPendingClear() const noexcept {
++        return pending_clear.has_value();
++    }
++
++    [[nodiscard]] VideoCore::TextureClear ConsumePendingClear() noexcept {
++        const VideoCore::TextureClear clear = *pending_clear;
++        pending_clear.reset();
++        return clear;
++    }
++
++    void FlushPendingClear() {
++        if (pending_clear) [[unlikely]] {
++            const VideoCore::TextureClear clear = *pending_clear;
++            pending_clear.reset();
++            runtime.FlushClear(*this, clear);
++        }
++    }
++
+ private:
+     /// Performs blit between the scaled/unscaled images
+     void BlitScale(const VideoCore::TextureBlit& blit, bool up_scale);
+@@ -300,6 +322,7 @@ public:
+     vk::UniqueImageView storage_view;
+     bool is_framebuffer{};
+     bool is_storage{};
++    std::optional<VideoCore::TextureClear> pending_clear;
+ };
+ 
+ class Framebuffer : public VideoCore::FramebufferParams {
+@@ -367,6 +390,14 @@ public:
+         return render_pass;
+     }
+ 
++    u32 Width() const noexcept {
++        return width;
++    }
++
++    u32 Height() const noexcept {
++        return height;
++    }
++
+     u32 Scale() const noexcept {
+         return res_scale;
+     }
+-- 
+2.56.1
+
