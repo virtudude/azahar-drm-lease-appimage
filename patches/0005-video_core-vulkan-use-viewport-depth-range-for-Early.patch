@@ -1,0 +1,305 @@
+From 05cf239dc4806a9b4c1009622d2126e60bc9406d Mon Sep 17 00:00:00 2001
+From: Erik Bourget <erik@ebourget.net>
+Date: Sun, 6 Dec 2026 20:33:54 -0500
+Subject: [PATCH] video_core/vulkan: use viewport depth range for Early-Z/LRZ
+ and skip no-op blends/logic-op
+
+- Map standard Z-buffering depth ranges ([0, 1]) through the Vulkan
+  viewport minDepth/maxDepth instead of emitting gl_FragDepth /
+  DepthReplacing in the fragment shader, preserving Early-Z and Adreno
+  LRZ rejection (bumping FramebufferConfig StructHash STRUCT_VERSION).
+  Non-Vulkan backends and out-of-range/W-buffer setups keep the
+  gl_FragDepth fallback.
+- Disable blending for mathematically no-op states (Add with One/Zero
+  on written channels) and leave logicOpEnable false for LogicOp::Copy
+  so tiled GPUs keep Early-Z/LRZ writes enabled.
+---
+ .../renderer_vulkan/vk_graphics_pipeline.cpp  |  5 ++-
+ .../renderer_vulkan/vk_graphics_pipeline.h    |  8 +++-
+ .../renderer_vulkan/vk_pipeline_cache.cpp     |  8 ++--
+ .../renderer_vulkan/vk_rasterizer.cpp         | 40 +++++++++++++++++++
+ .../shader/generator/glsl_fs_shader_gen.cpp   |  9 ++++-
+ .../shader/generator/pica_fs_config.cpp       | 18 +++++++++
+ .../shader/generator/pica_fs_config.h         |  4 +-
+ .../shader/generator/spv_fs_shader_gen.cpp    | 24 +++++++++--
+ 8 files changed, 105 insertions(+), 11 deletions(-)
+
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index 5cf8c83..d8a7df8 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -201,8 +201,11 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+             static_cast<vk::ColorComponentFlags>(info.GetFinalColorWriteMask(instance)),
+     };
+ 
++    const bool enable_logic_op =
++        !info.state.blending.blend_enable && !instance.NeedsLogicOpEmulation() &&
++        info.state.blending.logic_op != Pica::FramebufferRegs::LogicOp::Copy;
+     const vk::PipelineColorBlendStateCreateInfo color_blending = {
+-        .logicOpEnable = !info.state.blending.blend_enable && !instance.NeedsLogicOpEmulation(),
++        .logicOpEnable = enable_logic_op,
+         .logicOp = PicaToVK::LogicOp(info.state.blending.logic_op),
+         .attachmentCount = 1,
+         .pAttachments = &colorblend_attachment,
+diff --git a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+index b3d6793..3d9373c 100644
+--- a/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
++++ b/src/video_core/renderer_vulkan/vk_graphics_pipeline.h
+@@ -275,9 +275,15 @@ struct DynamicPipelineInfo {
+ 
+     Common::Rectangle<u32> scissor;
+     Common::Rectangle<s32> viewport;
++    f32 min_depth = 0.0f;
++    f32 max_depth = 1.0f;
+ 
+     bool operator==(const DynamicPipelineInfo& other) const noexcept {
+-        return std::memcmp(this, &other, sizeof(DynamicPipelineInfo)) == 0;
++        return std::tie(blend_color, stencil_reference, stencil_compare_mask, stencil_write_mask,
++                        scissor, viewport, min_depth, max_depth) ==
++               std::tie(other.blend_color, other.stencil_reference, other.stencil_compare_mask,
++                        other.stencil_write_mask, other.scissor, other.viewport, other.min_depth,
++                        other.max_depth);
+     }
+ };
+ 
+diff --git a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 675bb4c..d6e419d 100644
+--- a/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -427,14 +427,16 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
+                       current_depth_stencil = current_info.state.depth_stencil,
+                       rasterization = info.state.rasterization,
+                       depth_stencil = info.state.depth_stencil](vk::CommandBuffer cmdbuf) {
+-        if (dynamic.viewport != current_dynamic.viewport || is_dirty) {
++        if (dynamic.viewport != current_dynamic.viewport ||
++            dynamic.min_depth != current_dynamic.min_depth ||
++            dynamic.max_depth != current_dynamic.max_depth || is_dirty) {
+             const vk::Viewport vk_viewport = {
+                 .x = static_cast<f32>(dynamic.viewport.left),
+                 .y = static_cast<f32>(dynamic.viewport.top),
+                 .width = static_cast<f32>(dynamic.viewport.GetWidth()),
+                 .height = static_cast<f32>(dynamic.viewport.GetHeight()),
+-                .minDepth = 0.f,
+-                .maxDepth = 1.f,
++                .minDepth = dynamic.min_depth,
++                .maxDepth = dynamic.max_depth,
+             };
+             cmdbuf.setViewport(0, vk_viewport);
+         }
+diff --git a/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 126b12a..ad77771 100644
+--- a/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -220,6 +220,37 @@ void RasterizerVulkan::SyncDrawState() {
+     pipeline_info.state.blending.rgb_blend_emulation.Assign(rgb_blend_emulation);
+     pipeline_info.state.blending.alpha_blend_emulation.Assign(alpha_blend_emulation);
+ 
++    // Disable blending for mathematically no-op blend states (e.g. One/Zero Add on written
++    // channels) so tiled GPUs keep Early-Z/LRZ writes active across static and dynamic blend paths.
++    if (pipeline_info.state.blending.blend_enable && !rgb_blend_emulation &&
++        !alpha_blend_emulation) {
++        const auto color_fmt = regs.framebuffer.framebuffer.color_format.Value();
++        const bool has_alpha = color_fmt != Pica::FramebufferRegs::ColorFormat::RGB8 &&
++                               color_fmt != Pica::FramebufferRegs::ColorFormat::RGB565;
++        const bool writes_rgb = (color_mask & 0x7) != 0;
++        const bool writes_alpha = has_alpha && ((color_mask & 0x8) != 0);
++        const bool rgb_noop =
++            !writes_rgb ||
++            (pipeline_info.state.blending.color_blend_eq ==
++                 Pica::FramebufferRegs::BlendEquation::Add &&
++             pipeline_info.state.blending.src_color_blend_factor ==
++                 Pica::FramebufferRegs::BlendFactor::One &&
++             pipeline_info.state.blending.dst_color_blend_factor ==
++                 Pica::FramebufferRegs::BlendFactor::Zero);
++        const bool alpha_noop =
++            !writes_alpha ||
++            (pipeline_info.state.blending.alpha_blend_eq ==
++                 Pica::FramebufferRegs::BlendEquation::Add &&
++             pipeline_info.state.blending.src_alpha_blend_factor ==
++                 Pica::FramebufferRegs::BlendFactor::One &&
++             pipeline_info.state.blending.dst_alpha_blend_factor ==
++                 Pica::FramebufferRegs::BlendFactor::Zero);
++        if (rgb_noop && alpha_noop) {
++            pipeline_info.state.blending.blend_enable = 0;
++            pipeline_info.state.blending.logic_op = Pica::FramebufferRegs::LogicOp::Copy;
++        }
++    }
++
+     // SyncStencilTest();
+     const auto& stencil_test = regs.framebuffer.output_merger.stencil_test;
+     const bool test_enable = stencil_test.enable && regs.framebuffer.framebuffer.depth_format ==
+@@ -626,6 +657,15 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
+     };
+     pipeline_info.dynamic_info.scissor = draw_rect;
+ 
++    const f32 vp_min_depth = fs_data.depth_offset;
++    const f32 vp_max_depth = fs_data.depth_offset - fs_data.depth_scale;
++    const bool use_viewport_depth =
++        regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::ZBuffering &&
++        std::isfinite(vp_min_depth) && std::isfinite(vp_max_depth) && vp_min_depth >= 0.0f &&
++        vp_min_depth <= 1.0f && vp_max_depth >= 0.0f && vp_max_depth <= 1.0f;
++    pipeline_info.dynamic_info.min_depth = use_viewport_depth ? vp_min_depth : 0.0f;
++    pipeline_info.dynamic_info.max_depth = use_viewport_depth ? vp_max_depth : 1.0f;
++
+     // Draw the vertex batch
+     bool succeeded = true;
+     if (accelerate) {
+diff --git a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+index 972a248..484ae48 100644
+--- a/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/glsl_fs_shader_gen.cpp
+@@ -183,7 +183,9 @@ vec4 secondary_fragment_color = vec4(0.0);
+     if (config.framebuffer.shadow_rendering) {
+         WriteShadow();
+     } else {
+-        out += "gl_FragDepth = depth;\n";
++        if (config.framebuffer.use_frag_depth) {
++            out += "gl_FragDepth = depth;\n";
++        }
+         // Round the final fragment color to maintain the PICA's 8 bits of precision
+         out += "combiner_output = byteround(combiner_output);\n";
+         WriteBlending();
+@@ -197,6 +199,11 @@ vec4 secondary_fragment_color = vec4(0.0);
+ }
+ 
+ void FragmentModule::WriteDepth() {
++    if (!config.framebuffer.use_frag_depth) {
++        out += "float depth = gl_FragCoord.z;\n";
++        return;
++    }
++
+     // The PICA depth range is [-1, 0]. The vertex shader outputs the negated Z value, otherwise
+     // unmodified. When the depth range is [-1, 1], it is converted into [near, far] = [0, 1].
+     // This compresses our effective range into [0.5, 1]. To account for this we un-negate the value
+diff --git a/src/video_core/shader/generator/pica_fs_config.cpp b/src/video_core/shader/generator/pica_fs_config.cpp
+index 537b9be..b715336 100644
+--- a/src/video_core/shader/generator/pica_fs_config.cpp
++++ b/src/video_core/shader/generator/pica_fs_config.cpp
+@@ -2,6 +2,9 @@
+ // Licensed under GPLv3 or any later version
+ // Refer to the LICENSE.txt file included.
+ 
++#include <cmath>
++
++#include "video_core/pica_types.h"
+ #include "video_core/shader/generator/pica_fs_config.h"
+ 
+ namespace Pica::Shader {
+@@ -16,6 +19,16 @@ FramebufferConfig::FramebufferConfig(const Pica::RegsInternal& regs) {
+                                : Pica::FramebufferRegs::CompareFunc::Always);
+ 
+     alphablend_enable.Assign(output_merger.alphablend_enable);
++    const float depth_scale =
++        Pica::f24::FromRaw(regs.rasterizer.viewport_depth_range).ToFloat32();
++    const float depth_offset =
++        Pica::f24::FromRaw(regs.rasterizer.viewport_depth_near_plane).ToFloat32();
++    const float max_depth = depth_offset - depth_scale;
++    const bool can_use_viewport_depth =
++        regs.rasterizer.depthmap_enable == Pica::RasterizerRegs::DepthBuffering::ZBuffering &&
++        std::isfinite(depth_offset) && std::isfinite(max_depth) && depth_offset >= 0.0f &&
++        depth_offset <= 1.0f && max_depth >= 0.0f && max_depth <= 1.0f;
++    use_frag_depth.Assign(!can_use_viewport_depth);
+     requested_logic_op = output_merger.logic_op;
+ 
+     logic_op.Assign(Pica::FramebufferRegs::LogicOp::Copy);
+@@ -37,6 +50,11 @@ void FramebufferConfig::ApplyProfile(const Profile& profile) {
+         logic_op.Assign(requested_logic_op);
+     }
+ 
++    // Non-Vulkan backends use [-1, 1] clip depth and always compute gl_FragDepth in FS.
++    if (!profile.is_vulkan) {
++        use_frag_depth.Assign(1);
++    }
++
+     if (!alphablend_enable) {
+         return;
+     }
+diff --git a/src/video_core/shader/generator/pica_fs_config.h b/src/video_core/shader/generator/pica_fs_config.h
+index c5f2436..3e2924a 100644
+--- a/src/video_core/shader/generator/pica_fs_config.h
++++ b/src/video_core/shader/generator/pica_fs_config.h
+@@ -73,6 +73,7 @@ struct FramebufferConfig {
+         BitField<6, 4, Pica::FramebufferRegs::LogicOp> logic_op;
+         BitField<10, 1, u32> shadow_rendering;
+         BitField<11, 1, u32> alphablend_enable;
++        BitField<12, 1, u32> use_frag_depth;
+     };
+     BlendConfig requested_rgb_blend{};
+     BlendConfig requested_alpha_blend{};
+@@ -82,7 +83,7 @@ struct FramebufferConfig {
+     void ApplyProfile(const Profile& profile);
+ 
+     static consteval u64 StructHash() {
+-        constexpr u64 STRUCT_VERSION = 0;
++        constexpr u64 STRUCT_VERSION = 1;
+ 
+         using T = FramebufferConfig;
+         return Common::HashCombine(
+@@ -94,6 +95,7 @@ struct FramebufferConfig {
+             // fields
+             FIELD_HASH(alpha_test_func), FIELD_HASH(scissor_test_mode), FIELD_HASH(depthmap_enable),
+             FIELD_HASH(logic_op), FIELD_HASH(shadow_rendering), FIELD_HASH(alphablend_enable),
++            FIELD_HASH(use_frag_depth),
+             FIELD_HASH(requested_rgb_blend), FIELD_HASH(requested_alpha_blend),
+             FIELD_HASH(requested_logic_op),
+ 
+diff --git a/src/video_core/shader/generator/spv_fs_shader_gen.cpp b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+index 62d878e..df60c4d 100644
+--- a/src/video_core/shader/generator/spv_fs_shader_gen.cpp
++++ b/src/video_core/shader/generator/spv_fs_shader_gen.cpp
+@@ -109,6 +109,15 @@ void FragmentModule::Generate() {
+ }
+ 
+ void FragmentModule::WriteDepth() {
++    if (!config.framebuffer.use_frag_depth) {
++        if (config.texture.fog_mode == TexturingRegs::FogMode::Fog) {
++            const Id input_pointer_id{TypePointer(spv::StorageClass::Input, f32_id)};
++            depth =
++                OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(2u)));
++        }
++        return;
++    }
++
+     const Id input_pointer_id{TypePointer(spv::StorageClass::Input, f32_id)};
+     const Id gl_frag_coord_z{
+         OpLoad(f32_id, OpAccessChain(input_pointer_id, gl_frag_coord_id, ConstU32(2u)))};
+@@ -1520,15 +1529,20 @@ void FragmentModule::DefineEntryPoint() {
+ 
+     boost::container::small_vector<Id, 11> interface_ids{
+         primary_color_id, texcoord_id[0], texcoord_id[1], texcoord_id[2],   texcoord0_w_id,
+-        normquat_id,      view_id,        color_id,       gl_frag_coord_id, gl_frag_depth_id,
++        normquat_id,      view_id,        color_id,       gl_frag_coord_id,
+     };
++    if (config.framebuffer.use_frag_depth) {
++        interface_ids.push_back(gl_frag_depth_id);
++    }
+     if (use_fragment_shader_barycentric) {
+         interface_ids.push_back(gl_bary_coord_id);
+     }
+ 
+     AddEntryPoint(spv::ExecutionModel::Fragment, main_func, "main", interface_ids);
+     AddExecutionMode(main_func, spv::ExecutionMode::OriginUpperLeft);
+-    AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    if (config.framebuffer.use_frag_depth) {
++        AddExecutionMode(main_func, spv::ExecutionMode::DepthReplacing);
++    }
+ }
+ 
+ void FragmentModule::DefineUniformStructs() {
+@@ -1613,9 +1627,11 @@ void FragmentModule::DefineInterface() {
+ 
+     // Define built-ins
+     gl_frag_coord_id = DefineVar(vec_ids.Get(4), spv::StorageClass::Input);
+-    gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
+     Decorate(gl_frag_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragCoord);
+-    Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
++    if (config.framebuffer.use_frag_depth) {
++        gl_frag_depth_id = DefineVar(f32_id, spv::StorageClass::Output);
++        Decorate(gl_frag_depth_id, spv::Decoration::BuiltIn, spv::BuiltIn::FragDepth);
++    }
+     if (use_fragment_shader_barycentric) {
+         gl_bary_coord_id = DefineVar(vec_ids.Get(3), spv::StorageClass::Input);
+         Decorate(gl_bary_coord_id, spv::Decoration::BuiltIn, spv::BuiltIn::BaryCoordKHR);
+-- 
+2.56.1
+
